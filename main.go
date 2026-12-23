@@ -45,7 +45,9 @@ const (
 	llmhfInjected = 0x00000001
 	llkhfInjected = 0x00000010
 
-	vkEscape = 0x1B
+	vkEscape   = 0x1B
+	vkXButton1 = 0x05
+	vkXButton2 = 0x06
 
 	mouseEventLeftDown = 0x0002
 	mouseEventLeftUp   = 0x0004
@@ -211,6 +213,7 @@ var (
 	procLoadIcon            = user32.NewProc("LoadIconW")
 	procMessageBox          = user32.NewProc("MessageBoxW")
 	procSetDpiAwareness     = user32.NewProc("SetProcessDpiAwarenessContext")
+	procGetAsyncKeyState    = user32.NewProc("GetAsyncKeyState")
 
 	procGetModuleHandle = kernel32.NewProc("GetModuleHandleW")
 	procCreateMutex     = kernel32.NewProc("CreateMutexW")
@@ -271,15 +274,23 @@ func configPaths() []string {
 }
 
 func loadConfig() {
+	// exe横と%APPDATA%の両方に設定がある場合は、新しい方を読む。
+	// （exe横が書き込み不可で%APPDATA%へ保存された場合に、古い設定へ戻らないため）
+	best := ""
+	var bestTime time.Time
 	for _, p := range configPaths() {
-		data, err := os.ReadFile(p)
-		if err != nil {
-			continue
+		if fi, err := os.Stat(p); err == nil && (best == "" || fi.ModTime().After(bestTime)) {
+			best, bestTime = p, fi.ModTime()
 		}
-		var c config
-		if json.Unmarshal(data, &c) == nil {
-			cfg = c
-			break
+	}
+	if best != "" {
+		if data, err := os.ReadFile(best); err == nil {
+			// 欠けた項目は初期値のままにする（部分的なconfig.jsonで
+			// 有効/無効などが勝手にfalseへ倒れないため）
+			c := cfg
+			if json.Unmarshal(data, &c) == nil {
+				cfg = c
+			}
 		}
 	}
 	if cfg.CPS < 1 || cfg.CPS > 200 {
@@ -408,11 +419,30 @@ func sideSelected(id uint16) bool {
 	}
 }
 
+// sidePhysicallyHeld はサイドボタンの物理的な押下状態を返す。
+func sidePhysicallyHeld(id uint16) bool {
+	vk := uintptr(vkXButton1)
+	if id == xButton2 {
+		vk = vkXButton2
+	}
+	r, _, _ := procGetAsyncKeyState.Call(vk)
+	return r&0x8000 != 0
+}
+
 func anySideHeld() bool {
 	for id, held := range sideHeld {
-		if held && sideSelected(id) {
-			return true
+		if !held || !sideSelected(id) {
+			continue
 		}
+		// ロック画面やUACのセキュアデスクトップでボタンを離すと
+		// XButtonUpをフックで受け取れず、sideHeldがtrueのまま残る。
+		// そのまま次の通常左クリックで連打が始まらないよう、
+		// 物理状態と食い違う記録はここで捨てる。
+		if !sidePhysicallyHeld(id) {
+			sideHeld[id] = false
+			continue
+		}
+		return true
 	}
 	return false
 }
